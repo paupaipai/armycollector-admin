@@ -11,8 +11,13 @@ import { ADJUST_JPEG_QUALITY, ADJUST_MAX_WIDTH, REVIEW_BUCKET } from '../lib/car
  * fuera del marco.
  */
 
-const FRAME_W = 280;
-const FRAME_H = 420; // 2:3
+// Marco 2:3 de hasta 280×420; en pantallas angostas se achica para caber.
+// El recorte se calcula en píxeles de la imagen original, así que el tamaño
+// del marco no cambia el resultado, solo cómo se ve al editar.
+function frameSize() {
+  const w = typeof window === 'undefined' ? 280 : Math.round(Math.min(280, Math.max(200, window.innerWidth - 64)));
+  return { w, h: Math.round(w * 1.5) };
+}
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 5;
 const START_ZOOM = 1.03;
@@ -36,6 +41,7 @@ type Props = {
 export function ImageAdjustModal({
   title, subtitle, storagePath, currentUrl, currentLabel, approveLabel = 'Guardar y aprobar', outputType = 'image/jpeg', onClose, onSave,
 }: Props) {
+  const [{ w: FRAME_W, h: FRAME_H }] = useState(frameSize);
   const [src, setSrc] = useState<string | null>(null);
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
   const [zoom, setZoom] = useState(START_ZOOM);
@@ -147,8 +153,8 @@ export function ImageAdjustModal({
   }
 
   return createPortal(
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4 overflow-y-auto" onClick={() => !busy && onClose()}>
-      <div className="admin-card p-6 w-full max-w-3xl space-y-4" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 bg-black/70 flex items-start sm:items-center justify-center p-2 sm:p-4 overflow-y-auto" onClick={() => !busy && onClose()}>
+      <div className="admin-card p-4 sm:p-6 w-full max-w-3xl space-y-4 !rounded-3xl sm:!rounded-[2rem]" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 className="text-lg font-bold text-white">Ajustar encuadre · {title}</h3>
@@ -157,8 +163,8 @@ export function ImageAdjustModal({
           <button onClick={onClose} disabled={Boolean(busy)} className="text-violet-100/70 hover:text-white"><X size={18} /></button>
         </div>
 
-        <div className="flex flex-wrap justify-center gap-6">
-          <div className="space-y-1.5">
+        <div className="flex flex-wrap justify-center gap-4 sm:gap-6">
+          <div className="space-y-1.5 order-2 sm:order-none">
             <div className="text-xs font-bold text-violet-100/80">{currentLabel}</div>
             <div className="rounded-xl bg-black/25 flex items-center justify-center overflow-hidden" style={{ width: FRAME_W, height: FRAME_H }}>
               {currentUrl ? (
@@ -169,8 +175,8 @@ export function ImageAdjustModal({
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="text-xs font-bold text-violet-100/80">Nueva (arrastra para mover, rueda para zoom)</div>
+          <div className="space-y-1.5 order-1 sm:order-none">
+            <div className="text-xs font-bold text-violet-100/80">Nueva (arrastra para mover; zoom con la rueda o la barra)</div>
             <div
               className="relative rounded-xl bg-black/40 overflow-hidden cursor-grab active:cursor-grabbing touch-none select-none ring-2 ring-fuchsia-400/70"
               style={{ width: FRAME_W, height: FRAME_H }}
@@ -217,7 +223,7 @@ export function ImageAdjustModal({
 
         {error && <p className="text-sm text-red-300">{error}</p>}
 
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap gap-2 sm:gap-3 [&>button]:min-w-[140px]">
           <button type="button" className="flex-1 btn-secondary" onClick={onClose} disabled={Boolean(busy)}>Cancelar</button>
           <button type="button" className="flex-1 btn-secondary disabled:opacity-60" onClick={() => save(false)} disabled={Boolean(busy) || !natural}>
             {busy === 'save' ? <Loader2 size={15} className="animate-spin" /> : null} Guardar ajuste

@@ -193,7 +193,7 @@ export default function App() {
         <div className="px-4 py-2 flex items-center gap-3">
           <div className="shrink-0">
             <h1 className="text-base font-black text-white leading-tight">Army-Collector Admin</h1>
-            <p className="text-[11px] text-violet-100/70">{sessionEmail}</p>
+            <p className="hidden sm:block text-[11px] text-violet-100/70">{sessionEmail}</p>
           </div>
           <nav className="flex-1 flex gap-1.5 overflow-x-auto scrollbar-hide min-w-0">
             <TabButton active={tab === 'collection-types'} onClick={() => setTab('collection-types')} icon={<BookOpen size={14} />} label="Tipos" />
@@ -214,7 +214,7 @@ export default function App() {
         </div>
       </header>
 
-      <section className="w-full p-4 md:p-6">
+      <section className="w-full p-2 sm:p-4 md:p-6">
         <div className={tab !== 'collection-types' ? 'hidden' : ''}><CollectionTypesPanel collectionTypes={collectionTypes} onChanged={loadData} /></div>
         <div className={tab !== 'album-eras' ? 'hidden' : ''}><AlbumErasPanel collectionTypes={collectionTypes} albumEras={albumEras} onChanged={loadData} /></div>
         <div className={tab !== 'albums' ? 'hidden' : ''}><AlbumsPanel albums={albums} collectionTypes={collectionTypes} albumEras={albumEras} onChanged={loadData} /></div>

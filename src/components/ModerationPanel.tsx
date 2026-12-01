@@ -72,11 +72,28 @@ type Filters = {
   categoryId: string;
   member: string;
   side: '' | 'front' | 'back';
+  /** Fecha de envío (YYYY-MM-DD, hora local), ambos extremos incluidos. */
+  dateFrom: string;
+  dateTo: string;
 };
 
 type AdjustMeta = { width: number; height: number; byte_size: number };
 
-const EMPTY_FILTERS: Filters = { typeId: '', albumId: '', versionId: '', categoryId: '', member: '', side: '' };
+const EMPTY_FILTERS: Filters = { typeId: '', albumId: '', versionId: '', categoryId: '', member: '', side: '', dateFrom: '', dateTo: '' };
+
+/** YYYY-MM-DD de hoy (o hace `daysAgo` días) en hora local. */
+function localDay(daysAgo = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** Inicio del día local en ISO; con `nextDay`, el inicio del día siguiente (para un "hasta" inclusivo). */
+function dayStartIso(day: string, nextDay = false) {
+  const d = new Date(`${day}T00:00:00`);
+  if (nextDay) d.setDate(d.getDate() + 1);
+  return d.toISOString();
+}
 
 const MEMBER_ORDER = [...BTS_MEMBERS.map((m) => m.member as string), 'Group'];
 
@@ -98,11 +115,15 @@ function applyFilters(q: AnyQuery, f: Filters, typeAlbumIds: number[] | null, ca
   if (f.categoryId) q = q.eq(`${cardPrefix}category_id`, Number(f.categoryId));
   if (f.member) q = q.eq(`${cardPrefix}member`, f.member);
   if (f.side && sidePrefix !== null) q = q.eq(`${sidePrefix}side`, f.side);
+  // Fecha de envío: created_at de la tabla principal (aporte, reporte o propuesta).
+  if (f.dateFrom) q = q.gte('created_at', dayStartIso(f.dateFrom));
+  if (f.dateTo) q = q.lt('created_at', dayStartIso(f.dateTo, true));
   return q;
 }
 
 function activeFilterCount(f: Filters) {
-  return Object.values(f).filter(Boolean).length;
+  const { dateFrom, dateTo, ...rest } = f;
+  return Object.values(rest).filter(Boolean).length + (dateFrom || dateTo ? 1 : 0);
 }
 
 /** Pide un motivo (obligatorio) antes de una acción destructiva. */
@@ -183,10 +204,10 @@ export function ModerationPanel({ albums, versions, categories, cardSets, cards,
   const shared = { cardsById, albumsById, versionsById, categoriesById, setsById, currentByCardSide, cardLabel, setPrompt, setNotice, afterAction, filters, typeAlbumIds };
 
   return (
-    <div className="admin-card p-6 min-w-0 space-y-4">
+    <div className="admin-card p-3 sm:p-6 min-w-0 space-y-4 !rounded-3xl sm:!rounded-[2rem]">
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-xl font-black text-white flex items-center gap-2"><ShieldCheck size={20} /> Moderación</h2>
-        <div className="flex gap-1.5 flex-wrap">
+        <div className="grid grid-cols-3 gap-1.5 w-full sm:flex sm:w-auto sm:flex-wrap">
           <SectionButton active={section === 'images'} onClick={() => setSection('images')} icon={<ImageUp size={14} />} label="Imágenes" count={counts.images} />
           <SectionButton active={section === 'reports'} onClick={() => setSection('reports')} icon={<Flag size={14} />} label="Reportes" count={counts.reports} />
           <SectionButton active={section === 'submissions'} onClick={() => setSection('submissions')} icon={<Inbox size={14} />} label="Propuestas" count={counts.submissions} />
@@ -202,6 +223,8 @@ export function ModerationPanel({ albums, versions, categories, cardSets, cards,
         cards={cards}
         collectionTypes={collectionTypes}
         showSide={section !== 'submissions'}
+        total={counts[section]}
+        totalLabel={section === 'images' ? 'aportes pendientes' : section === 'reports' ? 'reportes abiertos' : 'propuestas pendientes'}
       />
 
       {notice && (
@@ -352,7 +375,7 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-3 items-center">
-        <input className="input max-w-xs !mt-0" placeholder="Filtrar por @usuario" value={handleFilter} onChange={(e) => setHandleFilter(e.target.value)} />
+        <input className="input sm:max-w-xs !mt-0 !py-2.5" placeholder="Filtrar por @usuario" value={handleFilter} onChange={(e) => setHandleFilter(e.target.value)} />
         <button className="btn-secondary" onClick={() => load(0)} disabled={loading}><RefreshCw size={14} /> Recargar</button>
         <p className="text-xs text-violet-100/60">
           Se muestran las más antiguas primero. Aprobar reduce la imagen a máx. 400×600 (JPEG 85 %) y la publica como imagen vigente.
@@ -374,7 +397,7 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
           const isReplace = current?.source_type === 'community';
           const busy = busyId != null;
           return (
-            <div key={img.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-4 space-y-3">
+            <div key={img.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-3 sm:p-4 space-y-3 min-w-0">
               <div>
                 <div className="font-bold text-white">{cardLabel(img.card_id)}</div>
                 <div className="text-xs text-violet-100/60 font-mono">{card?.code}</div>
@@ -399,15 +422,15 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
                 />
               </div>
               <div className="flex gap-2 flex-wrap">
-                <button className="btn-secondary !py-2" disabled={busy} onClick={() => setAdjusting(img)} title="Ajustar encuadre">
+                <button className="flex-1 sm:flex-none btn-secondary !py-2" disabled={busy} onClick={() => setAdjusting(img)} title="Ajustar encuadre">
                   <Crop size={15} /> Ajustar
                 </button>
                 {isReplace ? (
-                  <button className="flex-1 btn-primary !py-2 disabled:opacity-60" disabled={busy} onClick={() => approveReplace(img)} title="Solo si es claramente mejor que la vigente">
+                  <button className="order-first sm:order-none basis-full sm:basis-auto flex-1 btn-primary !py-2.5 sm:!py-2 disabled:opacity-60" disabled={busy} onClick={() => approveReplace(img)} title="Solo si es claramente mejor que la vigente">
                     {busyId === img.id ? <Loader2 size={15} className="animate-spin" /> : <Replace size={15} />} Reemplazo por calidad
                   </button>
                 ) : (
-                  <button className="flex-1 btn-primary !py-2 disabled:opacity-60" disabled={busy} onClick={() => approve(img, 'new')}>
+                  <button className="order-first sm:order-none basis-full sm:basis-auto flex-1 btn-primary !py-2.5 sm:!py-2 disabled:opacity-60" disabled={busy} onClick={() => approve(img, 'new')}>
                     {busyId === img.id ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />} Aprobar nuevo aporte
                   </button>
                 )}
@@ -639,7 +662,7 @@ function Reports({ cardsById, cardLabel, setPrompt, setNotice, afterAction, filt
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-3 items-center">
-        <select className="input max-w-xs !mt-0" value={status} onChange={(e) => setStatus(e.target.value as ReportStatus | '')}>
+        <select className="input sm:max-w-xs !mt-0 !py-2.5 flex-1 sm:flex-none" value={status} onChange={(e) => setStatus(e.target.value as ReportStatus | '')}>
           <option value="open">Abiertos</option>
           <option value="resolved_removed">Resueltos: retirada</option>
           <option value="resolved_kept">Resueltos: mantenida</option>
@@ -657,7 +680,7 @@ function Reports({ cardsById, cardLabel, setPrompt, setNotice, afterAction, filt
           const card = img ? cardsById.get(img.card_id) : undefined;
           const url = img && img.status === 'approved' && !img.taken_down_at ? imageUrlFor(img) : null;
           return (
-            <div key={r.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-4 space-y-3">
+            <div key={r.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-3 sm:p-4 space-y-3 min-w-0">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="font-bold text-white">{img ? cardLabel(img.card_id) : `Imagen #${r.card_image_id}`}</div>
@@ -675,7 +698,7 @@ function Reports({ cardsById, cardLabel, setPrompt, setNotice, afterAction, filt
               </div>
               {r.status === 'open' && (
                 <div className="flex gap-2 flex-wrap">
-                  <button className="flex-1 btn-primary !py-2 bg-red-600 hover:bg-red-500" disabled={!img || img.status !== 'approved' || Boolean(img.taken_down_at)} onClick={() => takedown(r)}>
+                  <button className="basis-full sm:basis-auto flex-1 btn-primary !py-2 bg-red-600 hover:bg-red-500" disabled={!img || img.status !== 'approved' || Boolean(img.taken_down_at)} onClick={() => takedown(r)}>
                     <Ban size={15} /> Retirar
                   </button>
                   <button className="flex-1 btn-secondary" onClick={() => keep(r)}><Check size={15} /> Mantener</button>
@@ -816,7 +839,7 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-3 items-center">
-        <select className="input max-w-xs !mt-0" value={status} onChange={(e) => setStatus(e.target.value as typeof status)}>
+        <select className="input sm:max-w-xs !mt-0 !py-2.5 flex-1 sm:flex-none" value={status} onChange={(e) => setStatus(e.target.value as typeof status)}>
           <option value="pending">Pendientes</option>
           <option value="approved">Aprobadas</option>
           <option value="rejected">Rechazadas</option>
@@ -834,7 +857,7 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
           const category = s.category_id != null ? categoriesById.get(s.category_id) : undefined;
           const set = s.card_set_id != null ? setsById.get(s.card_set_id) : undefined;
           return (
-            <div key={s.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-4 space-y-3">
+            <div key={s.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-3 sm:p-4 space-y-3 min-w-0">
               <div>
                 <div className="font-bold text-white">{s.card_name || 'Sin nombre'} · {s.member}</div>
                 <div className="text-xs text-violet-100/70">@{s.contributor_handle || 'sin usuario'} · {fmtDate(s.created_at)}</div>
@@ -911,7 +934,7 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
 // Piezas compartidas
 // ---------------------------------------------------------------------------
 
-function FilterBar({ filters, setFilters, albums, versions, categories, cards, collectionTypes, showSide }: {
+function FilterBar({ filters, setFilters, albums, versions, categories, cards, collectionTypes, showSide, total, totalLabel }: {
   filters: Filters;
   setFilters: (f: Filters) => void;
   albums: Album[];
@@ -920,6 +943,8 @@ function FilterBar({ filters, setFilters, albums, versions, categories, cards, c
   cards: Card[];
   collectionTypes: CollectionType[];
   showSide: boolean;
+  total: number;
+  totalLabel: string;
 }) {
   const albumOptions = useMemo(
     () => albums
@@ -945,19 +970,33 @@ function FilterBar({ filters, setFilters, albums, versions, categories, cards, c
   }
 
   const active = activeFilterCount(filters);
-  const sel = 'input !mt-0 !py-2 text-sm';
+  const sel = 'input !mt-0 !py-2 !px-3 text-sm min-w-0';
+  // En el celular los filtros se pliegan para que la lista quede a la vista.
+  const [open, setOpen] = useState(false);
+  const today = localDay();
+  const presets: { label: string; from: string; to: string }[] = [
+    { label: 'Hoy', from: today, to: today },
+    { label: 'Ayer', from: localDay(1), to: localDay(1) },
+    { label: 'Últimos 7 días', from: localDay(6), to: today },
+  ];
 
   return (
     <div className="rounded-2xl border border-violet-200/15 bg-white/5 p-3 space-y-2">
-      <div className="flex items-center gap-2 text-xs font-bold text-violet-100/80">
-        <Filter size={13} /> Filtros
+      <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-violet-100/80">
+        <button type="button" className="flex items-center gap-1.5 sm:pointer-events-none" onClick={() => setOpen((o) => !o)}>
+          <Filter size={13} /> Filtros
+          <span className="sm:hidden text-violet-100/60">{open ? '▲' : '▼'}</span>
+        </button>
+        <span className="rounded-lg bg-fuchsia-500/25 px-2 py-0.5 text-sm font-black text-white">
+          {total.toLocaleString('es-CL')} {totalLabel}{active > 0 ? ' con este filtro' : ''}
+        </span>
         {active > 0 && (
           <button className="ml-auto icon-btn !py-1 text-xs" onClick={() => setFilters(EMPTY_FILTERS)}>
             <X size={12} /> Limpiar ({active})
           </button>
         )}
       </div>
-      <div className="grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
+      <div className={`${open ? 'grid' : 'hidden'} sm:grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-6`}>
         <select className={sel} value={filters.typeId} onChange={(e) => set('typeId', e.target.value)}>
           <option value="">Todos los tipos</option>
           {collectionTypes.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
@@ -986,6 +1025,31 @@ function FilterBar({ filters, setFilters, albums, versions, categories, cards, c
           </select>
         )}
       </div>
+      <div className={`${open ? 'flex' : 'hidden'} sm:flex flex-wrap items-center gap-2 text-xs text-violet-100/80`}>
+        <span className="font-bold w-full sm:w-auto">Enviados</span>
+        <label className="flex items-center gap-1 flex-1 sm:flex-none min-w-[140px]">
+          desde
+          <input type="date" className={`${sel} flex-1 sm:!w-auto`} value={filters.dateFrom} max={filters.dateTo || today}
+            onChange={(e) => set('dateFrom', e.target.value)} />
+        </label>
+        <label className="flex items-center gap-1 flex-1 sm:flex-none min-w-[140px]">
+          hasta
+          <input type="date" className={`${sel} flex-1 sm:!w-auto`} value={filters.dateTo} min={filters.dateFrom || undefined} max={today}
+            onChange={(e) => set('dateTo', e.target.value)} />
+        </label>
+        {presets.map((p) => (
+          <button key={p.label} type="button"
+            className={`icon-btn !py-1 text-xs ${filters.dateFrom === p.from && filters.dateTo === p.to ? '!bg-fuchsia-500/40 text-white' : ''}`}
+            onClick={() => setFilters({ ...filters, dateFrom: p.from, dateTo: p.to })}>
+            {p.label}
+          </button>
+        ))}
+        {(filters.dateFrom || filters.dateTo) && (
+          <button type="button" className="icon-btn !py-1 text-xs" onClick={() => setFilters({ ...filters, dateFrom: '', dateTo: '' })}>
+            <X size={12} /> Cualquier fecha
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -1007,7 +1071,7 @@ function Thumb({ label, url, emptyText = 'Sin imagen' }: { label: string; url: s
 
 function SectionButton({ active, onClick, icon, label, count }: { active: boolean; onClick: () => void; icon: React.ReactNode; label: string; count: number }) {
   return (
-    <button onClick={onClick} className={`rounded-xl px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 transition ${active ? 'bg-fuchsia-600 text-white' : 'bg-white/10 border border-violet-200/20 text-violet-100 hover:bg-white/15'}`}>
+    <button onClick={onClick} className={`rounded-xl px-2 sm:px-3 py-2 sm:py-1.5 text-xs font-bold flex items-center justify-center gap-1.5 transition ${active ? 'bg-fuchsia-600 text-white' : 'bg-white/10 border border-violet-200/20 text-violet-100 hover:bg-white/15'}`}>
       {icon} {label}
       {count > 0 && <span className="rounded-full bg-white/20 px-1.5 text-[10px]">{count}</span>}
     </button>
@@ -1034,8 +1098,8 @@ function ReasonModal({ prompt, onClose }: { prompt: ReasonPrompt; onClose: () =>
   }
 
   return createPortal(
-    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => !busy && onClose()}>
-      <div className="admin-card p-6 max-w-md w-full space-y-4" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 bg-black/60 flex items-end sm:items-center justify-center p-2 sm:p-4" onClick={() => !busy && onClose()}>
+      <div className="admin-card p-4 sm:p-6 max-w-md w-full space-y-4 max-h-[90vh] overflow-y-auto !rounded-3xl sm:!rounded-[2rem]" onClick={(e) => e.stopPropagation()}>
         <h3 className="text-lg font-bold text-white">{prompt.title}</h3>
         <p className="text-sm text-violet-100/80">{prompt.description}</p>
         {prompt.presets && (
