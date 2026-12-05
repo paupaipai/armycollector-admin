@@ -28,6 +28,11 @@ type Section = 'images' | 'reports' | 'submissions';
 
 const PAGE = 24;
 
+/** Máximo de elementos por grupo al aprobar o rechazar en grupo: grupos chicos a propósito. */
+const BULK_MAX = 20;
+
+type BulkProgress = { label: string; done: number; total: number };
+
 const REJECT_PRESETS = [
   'No corresponde a esta card',
   'Imagen de baja calidad o borrosa',
@@ -38,6 +43,13 @@ const REJECT_PRESETS = [
   'Mal orientada o mal recortada',
   'Tiene marca de agua o texto encima',
   'Contenido inapropiado',
+];
+
+const SUBMISSION_REJECT_PRESETS = [
+  'La card ya existe en el catálogo',
+  'No es una photocard oficial',
+  'Imagen de baja calidad',
+  'Faltan datos para identificarla',
 ];
 
 const REPORT_REASON_LABEL: Record<string, string> = {
@@ -229,7 +241,7 @@ export function ModerationPanel({ albums, versions, categories, cardSets, cards,
 
       {notice && (
         <div className={`rounded-2xl px-4 py-3 text-sm flex items-start justify-between gap-3 ${notice.kind === 'ok' ? 'bg-emerald-500/15 text-emerald-100' : 'bg-red-500/15 text-red-100'}`}>
-          <span>{notice.text}</span>
+          <span className="whitespace-pre-line">{notice.text}</span>
           <button onClick={() => setNotice(null)}><X size={14} /></button>
         </div>
       )}
@@ -270,6 +282,8 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
   const [busyId, setBusyId] = useState<number | null>(null);
   const [handleFilter, setHandleFilter] = useState('');
   const [adjusting, setAdjusting] = useState<CardImage | null>(null);
+  const [bulk, setBulk] = useState<BulkProgress | null>(null);
+  const sel = useSelection(useMemo(() => rows.map((r) => r.id), [rows]));
 
   const load = useCallback(async (offset = 0) => {
     setLoading(true);
@@ -304,17 +318,94 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
     return cur && cur.source_type === 'community' ? cur : null;
   }
 
+  /** Reduce a máx. 400 px si hace falta, aprueba y la saca de la lista. Lanza si falla. */
+  async function approveOne(img: CardImage, mode: ApproveMode, note?: string) {
+    // Se publica en máx. 400 px: si el aporte es más grande se reduce antes.
+    if (!img.width || img.width > ADJUST_MAX_WIDTH) {
+      const small = await shrinkReviewImage(img.storage_path);
+      if (small) img = { ...img, ...(await adjustPendingImage(img, small.blob, small.width, small.height)) };
+    }
+    await moderateCardImage({ action: 'approve', cardImageId: img.id, mode, note });
+    setRows((r) => r.filter((x) => x.id !== img.id));
+  }
+
+  function sideLabel(img: CardImage) {
+    return `${cardLabel(img.card_id)} (${img.side === 'back' ? 'reverso' : 'frente'})`;
+  }
+
+  /** En grupo solo se aprueban nuevos aportes: los reemplazos piden comparar y nota, uno por uno. */
+  async function bulkApprove() {
+    const list = rows.filter((r) => sel.selected.has(r.id));
+    const skipped: CardImage[] = [];
+    const failed: { img: CardImage; msg: string }[] = [];
+    const approvedSides = new Set<string>();
+    let ok = 0;
+    setBulk({ label: 'Aprobando', done: 0, total: list.length });
+    for (const [i, img] of list.entries()) {
+      const key = `${img.card_id}:${img.side}`;
+      // Si ya aprobé ese lado en este mismo grupo, la siguiente sería un reemplazo.
+      if (communityCurrent(img) || approvedSides.has(key)) {
+        skipped.push(img);
+      } else {
+        try {
+          await approveOne(img, 'new');
+          approvedSides.add(key);
+          ok++;
+        } catch (err) {
+          failed.push({ img, msg: err instanceof Error ? err.message : 'error' });
+        }
+      }
+      setBulk({ label: 'Aprobando', done: i + 1, total: list.length });
+    }
+    setBulk(null);
+    sel.setSelected(new Set([...skipped, ...failed.map((f) => f.img)].map((x) => x.id)));
+    const text = bulkSummary(
+      `Grupo aprobado: ${ok} nuevo${ok === 1 ? '' : 's'} aporte${ok === 1 ? '' : 's'}.`,
+      skipped.map(sideLabel), 'ya tienen imagen de la comunidad: revísalas como reemplazo una por una',
+      failed.map((f) => `${sideLabel(f.img)}: ${f.msg}`),
+    );
+    await afterAction(text);
+    if (failed.length) setNotice({ kind: 'error', text });
+  }
+
+  function bulkReject() {
+    const list = rows.filter((r) => sel.selected.has(r.id));
+    setPrompt({
+      title: `Rechazar ${list.length} aporte${list.length === 1 ? '' : 's'}`,
+      description: 'Se usa el mismo motivo para todas. Lo ve cada persona que subió una.',
+      confirmLabel: `Rechazar ${list.length}`,
+      presets: REJECT_PRESETS,
+      danger: true,
+      // Cierra el modal enseguida para que se vea el avance en la barra.
+      run: async (reason) => { void runBulkReject(list, reason); },
+    });
+  }
+
+  async function runBulkReject(list: CardImage[], reason: string) {
+    const failed: { img: CardImage; msg: string }[] = [];
+    setBulk({ label: 'Rechazando', done: 0, total: list.length });
+    for (const [i, img] of list.entries()) {
+      try {
+        await moderateCardImage({ action: 'reject', cardImageId: img.id, reason });
+        setRows((r) => r.filter((x) => x.id !== img.id));
+      } catch (err) {
+        failed.push({ img, msg: err instanceof Error ? err.message : 'error' });
+      }
+      setBulk({ label: 'Rechazando', done: i + 1, total: list.length });
+    }
+    setBulk(null);
+    sel.setSelected(new Set(failed.map((f) => f.img.id)));
+    const ok = list.length - failed.length;
+    const text = bulkSummary(`Grupo rechazado: ${ok} aporte${ok === 1 ? '' : 's'} («${reason}»).`, [], '', failed.map((f) => `${sideLabel(f.img)}: ${f.msg}`));
+    await afterAction(text);
+    if (failed.length) setNotice({ kind: 'error', text });
+  }
+
   async function approve(img: CardImage, mode: ApproveMode, note?: string) {
-    if (busyId != null) return; // un clic a la vez: el doble clic dejó la card 2186 sin reverso
+    if (busyId != null || bulk) return; // un clic a la vez: el doble clic dejó la card 2186 sin reverso
     setBusyId(img.id);
     try {
-      // Se publica en máx. 400 px: si el aporte es más grande se reduce antes.
-      if (!img.width || img.width > ADJUST_MAX_WIDTH) {
-        const small = await shrinkReviewImage(img.storage_path);
-        if (small) img = { ...img, ...(await adjustPendingImage(img, small.blob, small.width, small.height)) };
-      }
-      await moderateCardImage({ action: 'approve', cardImageId: img.id, mode, note });
-      setRows((r) => r.filter((x) => x.id !== img.id));
+      await approveOne(img, mode, note);
       const side = img.side === 'back' ? 'reverso' : 'frente';
       await afterAction(mode === 'replace'
         ? `Reemplazo por calidad aprobado: ${cardLabel(img.card_id)} (${side}). Los 0,5 puntos pasan a @${img.contributor_handle || 'sin usuario'}.`
@@ -376,7 +467,12 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
     <div className="space-y-4">
       <div className="flex flex-wrap gap-3 items-center">
         <input className="input sm:max-w-xs !mt-0 !py-2.5" placeholder="Filtrar por @usuario" value={handleFilter} onChange={(e) => setHandleFilter(e.target.value)} />
-        <button className="btn-secondary" onClick={() => load(0)} disabled={loading}><RefreshCw size={14} /> Recargar</button>
+        <button className="btn-secondary" onClick={() => load(0)} disabled={loading || bulk != null}><RefreshCw size={14} /> Recargar</button>
+        {rows.length > 0 && (
+          <button className="btn-secondary" onClick={sel.selectVisible} disabled={bulk != null || sel.selected.size >= Math.min(BULK_MAX, rows.length)}>
+            <Check size={14} /> Seleccionar visibles (máx. {BULK_MAX})
+          </button>
+        )}
         <p className="text-xs text-violet-100/60">
           Se muestran las más antiguas primero. Aprobar reduce la imagen a máx. 400×600 (JPEG 85 %) y la publica como imagen vigente.
           Si el lado ya tiene imagen de la comunidad, solo se aprueba como <b>reemplazo por calidad</b> (los 0,5 puntos cambian de dueña); si no es claramente mejor, se rechaza.
@@ -395,15 +491,19 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
           const currentUrl = current ? imageUrlFor(current) : null;
           const pendingUrl = urls.get(img.storage_path) ?? null;
           const isReplace = current?.source_type === 'community';
-          const busy = busyId != null;
+          const busy = busyId != null || bulk != null;
+          const checked = sel.selected.has(img.id);
           return (
-            <div key={img.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-3 sm:p-4 space-y-3 min-w-0">
-              <div>
-                <div className="font-bold text-white">{cardLabel(img.card_id)}</div>
-                <div className="text-xs text-violet-100/60 font-mono">{card?.code}</div>
-                <div className="text-xs text-violet-100/70 mt-1">
-                  {img.side === 'back' ? 'Reverso' : 'Frente'} · @{img.contributor_handle || 'sin usuario'} · {fmtDate(img.created_at)}
-                  {img.width && img.height ? ` · ${img.width}×${img.height}` : ''}
+            <div key={img.id} className={`rounded-3xl border p-3 sm:p-4 space-y-3 min-w-0 ${checked ? 'border-fuchsia-400/70 bg-fuchsia-500/10' : 'border-violet-200/15 bg-white/5'}`}>
+              <div className="flex items-start gap-3">
+                <SelectBox checked={checked} disabled={busy || (!checked && sel.selected.size >= BULK_MAX)} onChange={() => sel.toggle(img.id)} />
+                <div className="min-w-0">
+                  <div className="font-bold text-white">{cardLabel(img.card_id)}</div>
+                  <div className="text-xs text-violet-100/60 font-mono">{card?.code}</div>
+                  <div className="text-xs text-violet-100/70 mt-1">
+                    {img.side === 'back' ? 'Reverso' : 'Frente'} · @{img.contributor_handle || 'sin usuario'} · {fmtDate(img.created_at)}
+                    {img.width && img.height ? ` · ${img.width}×${img.height}` : ''}
+                  </div>
                 </div>
               </div>
               <div className={`rounded-lg px-2 py-1 text-[11px] font-bold ${isReplace ? 'bg-amber-500/20 text-amber-100' : 'bg-emerald-500/15 text-emerald-100'}`}>
@@ -445,6 +545,26 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
 
       {loading && <p className="text-violet-100/60 flex items-center gap-2"><Loader2 size={14} className="animate-spin" /> Cargando…</p>}
       {hasMore && !loading && <button className="btn-secondary" onClick={() => load(rows.length)}>Cargar más</button>}
+
+      {(() => {
+        const picked = rows.filter((r) => sel.selected.has(r.id));
+        const replaces = picked.filter((r) => communityCurrent(r)).length;
+        const news = picked.length - replaces;
+        return (
+          <BulkBar
+            count={picked.length}
+            selectable={rows.length}
+            progress={bulk}
+            approveCount={news}
+            approveLabel={`Aprobar ${news} nuevo${news === 1 ? '' : 's'}`}
+            hint={replaces ? `${replaces} ya tiene${replaces === 1 ? '' : 'n'} imagen de la comunidad (reemplazo): no se aprueba${replaces === 1 ? '' : 'n'} en grupo, solo se puede${replaces === 1 ? '' : 'n'} rechazar.` : undefined}
+            onSelectVisible={sel.selectVisible}
+            onClear={sel.clear}
+            onApprove={() => void bulkApprove()}
+            onReject={bulkReject}
+          />
+        );
+      })()}
 
       {adjusting && (() => {
         const current = currentByCardSide.get(`${adjusting.card_id}:${adjusting.side}`);
@@ -730,6 +850,9 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
    * actualizar desde acá, así que al aprobar se corrigen en card_images.
    */
   const adjusted = useRef(new Map<number, { front?: AdjustMeta; back?: AdjustMeta }>());
+  const [bulk, setBulk] = useState<BulkProgress | null>(null);
+  const pendingIds = useMemo(() => rows.filter((s) => s.status === 'pending').map((s) => s.id), [rows]);
+  const sel = useSelection(pendingIds);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -761,21 +884,92 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
 
   useEffect(() => { void load(); }, [load]);
 
+  /** Reduce frente y reverso a máx. 400 px y aprueba. Lanza si falla. */
+  async function approveOne(s: CardSubmission) {
+    for (const side of ['front', 'back'] as const) {
+      const path = side === 'front' ? s.storage_path : s.back_storage_path;
+      if (!path || s.bucket_id !== REVIEW_BUCKET) continue;
+      const small = await shrinkReviewImage(path, outputTypeForPath(path));
+      if (!small) continue;
+      await overwriteReviewImage(path, small.blob);
+      const prev = adjusted.current.get(s.id) || {};
+      adjusted.current.set(s.id, { ...prev, [side]: { width: small.width, height: small.height, byte_size: small.blob.size } });
+    }
+    const res = await moderateCardSubmission({ action: 'approve', submissionId: s.id });
+    await fixAdjustedMeta(s.id, res.cardId, res.backPendingImageId);
+    return res;
+  }
+
+  function subLabel(s: CardSubmission) {
+    return `${s.card_name || 'Sin nombre'} · ${s.member}`;
+  }
+
+  async function bulkApprove() {
+    const list = rows.filter((s) => sel.selected.has(s.id));
+    const failed: { s: CardSubmission; msg: string }[] = [];
+    let created = 0;
+    let resolved = 0;
+    let backs = 0;
+    setBulk({ label: 'Aprobando', done: 0, total: list.length });
+    for (const [i, s] of list.entries()) {
+      try {
+        const res = await approveOne(s);
+        if (res.action === 'resolve') resolved++;
+        else created++;
+        if (res.backPendingImageId) backs++;
+      } catch (err) {
+        failed.push({ s, msg: err instanceof Error ? err.message : 'error' });
+      }
+      setBulk({ label: 'Aprobando', done: i + 1, total: list.length });
+    }
+    await load();
+    setBulk(null);
+    sel.setSelected(new Set(failed.map((f) => f.s.id)));
+    const parts = [`Grupo aprobado: ${created} card${created === 1 ? '' : 's'} creada${created === 1 ? '' : 's'}.`];
+    if (resolved) parts.push(`${resolved} de álbum no listado marcada${resolved === 1 ? '' : 's'} como resuelta${resolved === 1 ? '' : 's'} (crea esas cards a mano).`);
+    if (backs) parts.push(`${backs} reverso${backs === 1 ? '' : 's'} quedó pendiente en Imágenes.`);
+    const text = bulkSummary(parts.join(' '), [], '', failed.map((f) => `${subLabel(f.s)}: ${f.msg}`));
+    await afterAction(text);
+    if (failed.length) setNotice({ kind: 'error', text });
+  }
+
+  function bulkReject() {
+    const list = rows.filter((s) => sel.selected.has(s.id));
+    setPrompt({
+      title: `Rechazar ${list.length} propuesta${list.length === 1 ? '' : 's'}`,
+      description: 'Se usa el mismo motivo para todas. Lo ve cada persona que propuso una.',
+      confirmLabel: `Rechazar ${list.length}`,
+      presets: SUBMISSION_REJECT_PRESETS,
+      danger: true,
+      run: async (reason) => { void runBulkReject(list, reason); },
+    });
+  }
+
+  async function runBulkReject(list: CardSubmission[], reason: string) {
+    const failed: { s: CardSubmission; msg: string }[] = [];
+    setBulk({ label: 'Rechazando', done: 0, total: list.length });
+    for (const [i, s] of list.entries()) {
+      try {
+        await moderateCardSubmission({ action: 'reject', submissionId: s.id, reason });
+      } catch (err) {
+        failed.push({ s, msg: err instanceof Error ? err.message : 'error' });
+      }
+      setBulk({ label: 'Rechazando', done: i + 1, total: list.length });
+    }
+    await load();
+    setBulk(null);
+    sel.setSelected(new Set(failed.map((f) => f.s.id)));
+    const ok = list.length - failed.length;
+    const text = bulkSummary(`Grupo rechazado: ${ok} propuesta${ok === 1 ? '' : 's'} («${reason}»).`, [], '', failed.map((f) => `${subLabel(f.s)}: ${f.msg}`));
+    await afterAction(text);
+    if (failed.length) setNotice({ kind: 'error', text });
+  }
+
   async function approve(s: CardSubmission) {
+    if (busyId != null || bulk) return;
     setBusyId(s.id);
     try {
-      // Frente y reverso se publican en máx. 400 px: se reducen antes de aprobar.
-      for (const side of ['front', 'back'] as const) {
-        const path = side === 'front' ? s.storage_path : s.back_storage_path;
-        if (!path || s.bucket_id !== REVIEW_BUCKET) continue;
-        const small = await shrinkReviewImage(path, outputTypeForPath(path));
-        if (!small) continue;
-        await overwriteReviewImage(path, small.blob);
-        const prev = adjusted.current.get(s.id) || {};
-        adjusted.current.set(s.id, { ...prev, [side]: { width: small.width, height: small.height, byte_size: small.blob.size } });
-      }
-      const res = await moderateCardSubmission({ action: 'approve', submissionId: s.id });
-      await fixAdjustedMeta(s.id, res.cardId, res.backPendingImageId);
+      const res = await approveOne(s);
       await load();
       if (res.action === 'resolve') {
         await afterAction('Propuesta marcada como resuelta. Al ser de un álbum no listado, no se creó ninguna card: créala a mano en Álbumes / Carga masiva.');
@@ -826,7 +1020,7 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
       title: 'Rechazar propuesta',
       description: 'El motivo lo ve quien la propuso.',
       confirmLabel: 'Rechazar',
-      presets: ['La card ya existe en el catálogo', 'No es una photocard oficial', 'Imagen de baja calidad', 'Faltan datos para identificarla'],
+      presets: SUBMISSION_REJECT_PRESETS,
       danger: true,
       run: async (reason) => {
         await moderateCardSubmission({ action: 'reject', submissionId: s.id, reason });
@@ -844,7 +1038,12 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
           <option value="approved">Aprobadas</option>
           <option value="rejected">Rechazadas</option>
         </select>
-        <button className="btn-secondary" onClick={load} disabled={loading}><RefreshCw size={14} /> Recargar</button>
+        <button className="btn-secondary" onClick={load} disabled={loading || bulk != null}><RefreshCw size={14} /> Recargar</button>
+        {pendingIds.length > 0 && (
+          <button className="btn-secondary" onClick={sel.selectVisible} disabled={bulk != null || sel.selected.size >= Math.min(BULK_MAX, pendingIds.length)}>
+            <Check size={14} /> Seleccionar visibles (máx. {BULK_MAX})
+          </button>
+        )}
         <p className="text-xs text-violet-100/60">Aprobar crea la card (visible) con un code automático y publica el frente. El reverso queda pendiente en Imágenes.</p>
       </div>
 
@@ -856,11 +1055,18 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
           const version = s.version_id != null ? versionsById.get(s.version_id) : undefined;
           const category = s.category_id != null ? categoriesById.get(s.category_id) : undefined;
           const set = s.card_set_id != null ? setsById.get(s.card_set_id) : undefined;
+          const checked = sel.selected.has(s.id);
+          const busy = busyId === s.id || bulk != null;
           return (
-            <div key={s.id} className="rounded-3xl border border-violet-200/15 bg-white/5 p-3 sm:p-4 space-y-3 min-w-0">
-              <div>
-                <div className="font-bold text-white">{s.card_name || 'Sin nombre'} · {s.member}</div>
-                <div className="text-xs text-violet-100/70">@{s.contributor_handle || 'sin usuario'} · {fmtDate(s.created_at)}</div>
+            <div key={s.id} className={`rounded-3xl border p-3 sm:p-4 space-y-3 min-w-0 ${checked ? 'border-fuchsia-400/70 bg-fuchsia-500/10' : 'border-violet-200/15 bg-white/5'}`}>
+              <div className="flex items-start gap-3">
+                {s.status === 'pending' && (
+                  <SelectBox checked={checked} disabled={busy || (!checked && sel.selected.size >= BULK_MAX)} onChange={() => sel.toggle(s.id)} />
+                )}
+                <div className="min-w-0">
+                  <div className="font-bold text-white">{s.card_name || 'Sin nombre'} · {s.member}</div>
+                  <div className="text-xs text-violet-100/70">@{s.contributor_handle || 'sin usuario'} · {fmtDate(s.created_at)}</div>
+                </div>
               </div>
               {s.album_unlisted ? (
                 <div className="rounded-2xl bg-amber-500/15 text-amber-100 text-xs px-3 py-2">
@@ -881,10 +1087,10 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
               </div>
               {s.status === 'pending' && s.bucket_id === REVIEW_BUCKET && (
                 <div className="grid grid-cols-2 gap-2">
-                  <button className="btn-secondary !py-1.5 text-xs" disabled={busyId === s.id || !urls.get(s.storage_path)} onClick={() => setAdjusting({ s, side: 'front' })}>
+                  <button className="btn-secondary !py-1.5 text-xs" disabled={busy || !urls.get(s.storage_path)} onClick={() => setAdjusting({ s, side: 'front' })}>
                     <Crop size={13} /> Ajustar frente
                   </button>
-                  <button className="btn-secondary !py-1.5 text-xs" disabled={busyId === s.id || !s.back_storage_path} onClick={() => setAdjusting({ s, side: 'back' })}>
+                  <button className="btn-secondary !py-1.5 text-xs" disabled={busy || !s.back_storage_path} onClick={() => setAdjusting({ s, side: 'back' })}>
                     <Crop size={13} /> Ajustar reverso
                   </button>
                 </div>
@@ -893,11 +1099,11 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
               {s.created_card_id && <p className="text-xs text-violet-100/60">Card creada: #{s.created_card_id}</p>}
               {s.status === 'pending' && (
                 <div className="flex gap-2">
-                  <button className="flex-1 btn-primary !py-2 disabled:opacity-60" disabled={busyId === s.id} onClick={() => approve(s)}>
+                  <button className="flex-1 btn-primary !py-2 disabled:opacity-60" disabled={busy} onClick={() => approve(s)}>
                     {busyId === s.id ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
                     {s.album_unlisted ? 'Marcar resuelta' : 'Aprobar y crear card'}
                   </button>
-                  <button className="flex-1 btn-secondary text-red-200" disabled={busyId === s.id} onClick={() => reject(s)}>
+                  <button className="flex-1 btn-secondary text-red-200" disabled={busy} onClick={() => reject(s)}>
                     <X size={15} /> Rechazar
                   </button>
                 </div>
@@ -907,6 +1113,18 @@ function Submissions({ albumsById, versionsById, categoriesById, setsById, setPr
         })}
       </div>
       {loading && <p className="text-violet-100/60 flex items-center gap-2"><Loader2 size={14} className="animate-spin" /> Cargando…</p>}
+
+      <BulkBar
+        count={sel.selected.size}
+        selectable={pendingIds.length}
+        progress={bulk}
+        approveCount={sel.selected.size}
+        approveLabel={`Aprobar ${sel.selected.size}`}
+        onSelectVisible={sel.selectVisible}
+        onClear={sel.clear}
+        onApprove={() => void bulkApprove()}
+        onReject={bulkReject}
+      />
 
       {adjusting && (() => {
         const { s, side } = adjusting;
@@ -1050,6 +1268,104 @@ function FilterBar({ filters, setFilters, albums, versions, categories, cards, c
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * Selección para aprobar/rechazar en grupo. `ids` son los elementos que se
+ * pueden seleccionar ahora; lo que deja de estar en la lista se quita solo.
+ */
+function useSelection(ids: number[]) {
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const key = ids.join(',');
+  useEffect(() => {
+    const visible = new Set(ids);
+    setSelected((prev) => {
+      const next = new Set([...prev].filter((id) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [key]);
+
+  const toggle = (id: number) => setSelected((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else if (next.size < BULK_MAX) next.add(id);
+    return next;
+  });
+  const selectVisible = () => setSelected((prev) => {
+    const next = new Set(prev);
+    for (const id of ids) {
+      if (next.size >= BULK_MAX) break;
+      next.add(id);
+    }
+    return next;
+  });
+  const clear = () => setSelected(new Set());
+  return { selected, setSelected, toggle, selectVisible, clear };
+}
+
+/** Resumen de una acción en grupo, con lo saltado y lo fallido por línea. */
+function bulkSummary(done: string, skipped: string[], skippedWhy: string, failed: string[]) {
+  const lines = [done];
+  if (skipped.length) lines.push(`Saltadas (${skippedWhy}), siguen seleccionadas:`, ...skipped.map((s) => `• ${s}`));
+  if (failed.length) lines.push('Fallaron, siguen seleccionadas:', ...failed.map((s) => `• ${s}`));
+  return lines.join('\n');
+}
+
+function SelectBox({ checked, disabled, onChange }: { checked: boolean; disabled?: boolean; onChange: () => void }) {
+  return (
+    <label className="shrink-0 -m-1 p-1 cursor-pointer" title={disabled ? `Máximo ${BULK_MAX} por grupo` : 'Seleccionar para el grupo'}>
+      <input type="checkbox" className="h-5 w-5 accent-fuchsia-500 cursor-pointer disabled:cursor-not-allowed" checked={checked} disabled={disabled} onChange={onChange} />
+    </label>
+  );
+}
+
+function BulkBar({ count, selectable, progress, approveCount, approveLabel, hint, onSelectVisible, onClear, onApprove, onReject }: {
+  count: number;
+  selectable: number;
+  progress: BulkProgress | null;
+  approveCount: number;
+  approveLabel: string;
+  hint?: string;
+  onSelectVisible: () => void;
+  onClear: () => void;
+  onApprove: () => void;
+  onReject: () => void;
+}) {
+  if (!progress && selectable === 0) return null;
+  const active = count > 0 || progress;
+  return (
+    <div className={`${active ? 'sticky bottom-2 z-30 shadow-2xl shadow-black/50 bg-[#2a0f45]/95 backdrop-blur border-fuchsia-400/40' : 'bg-white/5 border-violet-200/15'} rounded-2xl border p-2.5 sm:p-3 flex flex-wrap items-center gap-2`}>
+      {progress ? (
+        <span className="flex items-center gap-2 text-sm font-bold text-white">
+          <Loader2 size={15} className="animate-spin" /> {progress.label} {progress.done}/{progress.total}…
+        </span>
+      ) : (
+        <>
+          <span className="text-sm font-bold text-white mr-1">
+            {count > 0 ? `${count} seleccionada${count === 1 ? '' : 's'}` : 'Grupo'}
+            <span className="text-violet-100/50 font-normal"> · máx. {BULK_MAX}</span>
+          </span>
+          <button className="icon-btn !py-1.5 text-xs" onClick={onSelectVisible} disabled={count >= Math.min(BULK_MAX, selectable)}>
+            Seleccionar visibles
+          </button>
+          {count > 0 && (
+            <>
+              <button className="icon-btn !py-1.5 text-xs" onClick={onClear}><X size={12} /> Limpiar</button>
+              <div className="basis-full sm:basis-auto sm:ml-auto flex gap-2">
+                <button className="flex-1 sm:flex-none btn-primary !py-2 disabled:opacity-50" disabled={approveCount === 0} onClick={onApprove}>
+                  <Check size={15} /> {approveLabel}
+                </button>
+                <button className="flex-1 sm:flex-none btn-secondary !py-2 text-red-200" onClick={onReject}>
+                  <X size={15} /> Rechazar {count}
+                </button>
+              </div>
+              {hint && <p className="basis-full text-[11px] text-amber-100/80">{hint}</p>}
+            </>
+          )}
+        </>
+      )}
     </div>
   );
 }
