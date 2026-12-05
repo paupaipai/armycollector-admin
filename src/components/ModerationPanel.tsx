@@ -45,6 +45,8 @@ const REJECT_PRESETS = [
   'Contenido inapropiado',
 ];
 
+const REPLACE_PRESETS = ['Más nítida', 'Mejor resolución', 'Sin reflejos', 'Mejor recorte', 'Colores más fieles'];
+
 const SUBMISSION_REJECT_PRESETS = [
   'La card ya existe en el catálogo',
   'No es una photocard oficial',
@@ -333,24 +335,46 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
     return `${cardLabel(img.card_id)} (${img.side === 'back' ? 'reverso' : 'frente'})`;
   }
 
-  /** En grupo solo se aprueban nuevos aportes: los reemplazos piden comparar y nota, uno por uno. */
-  async function bulkApprove() {
+  /**
+   * Aprueba el grupo: los nuevos aportes tal cual y, si hay reemplazos por
+   * calidad, primero pide una nota que se usa igual para todos ellos.
+   */
+  function bulkApprove() {
     const list = rows.filter((r) => sel.selected.has(r.id));
+    const replaces = list.filter((r) => communityCurrent(r)).length;
+    if (!replaces) { void runBulkApprove(list); return; }
+    const news = list.length - replaces;
+    setPrompt({
+      title: `Aprobar ${list.length}: ${replaces} reemplazo${replaces === 1 ? '' : 's'} por calidad${news ? ` y ${news} nuevo${news === 1 ? '' : 's'}` : ''}`,
+      description:
+        `La nota se usa igual para los ${replaces} reemplazo${replaces === 1 ? '' : 's'}. En cada uno la nueva pasa a ser la vigente y los 0,5 puntos de ese lado ` +
+        'pasan a quien subió la nueva (si es la misma persona, conserva los suyos). Úsalo solo si todas son claramente mejores.',
+      confirmLabel: `Aprobar ${list.length}`,
+      presets: REPLACE_PRESETS,
+      // Cierra el modal enseguida para que se vea el avance en la barra.
+      run: async (note) => { void runBulkApprove(list, note); },
+    });
+  }
+
+  async function runBulkApprove(list: CardImage[], replaceNote?: string) {
     const skipped: CardImage[] = [];
     const failed: { img: CardImage; msg: string }[] = [];
     const approvedSides = new Set<string>();
-    let ok = 0;
+    let okNew = 0;
+    let okReplace = 0;
     setBulk({ label: 'Aprobando', done: 0, total: list.length });
     for (const [i, img] of list.entries()) {
       const key = `${img.card_id}:${img.side}`;
-      // Si ya aprobé ese lado en este mismo grupo, la siguiente sería un reemplazo.
-      if (communityCurrent(img) || approvedSides.has(key)) {
+      // Dos del mismo lado en un grupo: no sé cuál es mejor, así que la segunda se salta.
+      if (approvedSides.has(key)) {
         skipped.push(img);
       } else {
+        const isReplace = Boolean(communityCurrent(img));
         try {
-          await approveOne(img, 'new');
+          await approveOne(img, isReplace ? 'replace' : 'new', isReplace ? replaceNote : undefined);
           approvedSides.add(key);
-          ok++;
+          if (isReplace) okReplace++;
+          else okNew++;
         } catch (err) {
           failed.push({ img, msg: err instanceof Error ? err.message : 'error' });
         }
@@ -359,9 +383,11 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
     }
     setBulk(null);
     sel.setSelected(new Set([...skipped, ...failed.map((f) => f.img)].map((x) => x.id)));
+    const parts = [`Grupo aprobado: ${okNew} nuevo${okNew === 1 ? '' : 's'} aporte${okNew === 1 ? '' : 's'}`];
+    if (okReplace) parts.push(` y ${okReplace} reemplazo${okReplace === 1 ? '' : 's'} por calidad («${replaceNote}»)`);
     const text = bulkSummary(
-      `Grupo aprobado: ${ok} nuevo${ok === 1 ? '' : 's'} aporte${ok === 1 ? '' : 's'}.`,
-      skipped.map(sideLabel), 'ya tienen imagen de la comunidad: revísalas como reemplazo una por una',
+      `${parts.join('')}.`,
+      skipped.map(sideLabel), 'otra del mismo lado ya se aprobó en este grupo',
       failed.map((f) => `${sideLabel(f.img)}: ${f.msg}`),
     );
     await afterAction(text);
@@ -427,7 +453,7 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
         : `La nueva pasa a ser la imagen vigente y los 0,5 puntos de este lado pasan de @${cur?.contributor_handle || 'sin usuario'} a @${img.contributor_handle || 'sin usuario'}. ` +
           'Úsalo solo si es claramente mejor; si es equivalente, rechaza con "No mejora la imagen actual".',
       confirmLabel: 'Aprobar reemplazo',
-      presets: ['Más nítida', 'Mejor resolución', 'Sin reflejos', 'Mejor recorte', 'Colores más fieles'],
+      presets: REPLACE_PRESETS,
       run: async (note) => {
         await approve(img, 'replace', note);
       },
@@ -549,18 +575,17 @@ function PendingImages({ cardsById, currentByCardSide, cardLabel, setPrompt, set
       {(() => {
         const picked = rows.filter((r) => sel.selected.has(r.id));
         const replaces = picked.filter((r) => communityCurrent(r)).length;
-        const news = picked.length - replaces;
         return (
           <BulkBar
             count={picked.length}
             selectable={rows.length}
             progress={bulk}
-            approveCount={news}
-            approveLabel={`Aprobar ${news} nuevo${news === 1 ? '' : 's'}`}
-            hint={replaces ? `${replaces} ya tiene${replaces === 1 ? '' : 'n'} imagen de la comunidad (reemplazo): no se aprueba${replaces === 1 ? '' : 'n'} en grupo, solo se puede${replaces === 1 ? '' : 'n'} rechazar.` : undefined}
+            approveCount={picked.length}
+            approveLabel={`Aprobar ${picked.length}`}
+            hint={replaces ? `${replaces} de ${picked.length} ${replaces === 1 ? 'es reemplazo' : 'son reemplazos'} por calidad: al aprobar te pido una nota, la misma para todos.` : undefined}
             onSelectVisible={sel.selectVisible}
             onClear={sel.clear}
-            onApprove={() => void bulkApprove()}
+            onApprove={bulkApprove}
             onReject={bulkReject}
           />
         );
