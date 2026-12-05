@@ -1,6 +1,6 @@
 import { PointerEvent, WheelEvent, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Loader2, Minus, Plus, RotateCcw, X } from 'lucide-react';
+import { Check, Grid3x3, Loader2, Minus, Plus, RotateCcw, RotateCw, X } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { ADJUST_JPEG_QUALITY, ADJUST_MAX_WIDTH, REVIEW_BUCKET } from '../lib/cardImages';
 
@@ -9,6 +9,10 @@ import { ADJUST_JPEG_QUALITY, ADJUST_MAX_WIDTH, REVIEW_BUCKET } from '../lib/car
  * ImageCropper de la app: marco 2:3, la imagen siempre cubre el marco
  * (baseScale = max), zoom 1×–5× partiendo en 1.03× y sin poder arrastrarla
  * fuera del marco.
+ *
+ * Además se puede enderezar: giro fino de ±MAX_TILT° más giros de 90°. Al
+ * girar, la escala mínima crece lo justo para que la imagen siga cubriendo
+ * todo el marco (sin esquinas vacías).
  */
 
 // Marco 2:3 de hasta 280×420; en pantallas angostas se achica para caber.
@@ -21,6 +25,10 @@ function frameSize() {
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 5;
 const START_ZOOM = 1.03;
+const MAX_TILT = 20;
+const TILT_STEP = 0.2;
+/** Holgura para que el redondeo no deje un borde vacío en las esquinas. */
+const COVER_SLACK = 1.002;
 
 export type AdjustResult = { blob: Blob; width: number; height: number };
 
@@ -46,6 +54,10 @@ export function ImageAdjustModal({
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
   const [zoom, setZoom] = useState(START_ZOOM);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
+  /** Giros de 90° (0–3) y giro fino en grados. */
+  const [quarter, setQuarter] = useState(0);
+  const [tilt, setTilt] = useState(0);
+  const [grid, setGrid] = useState(true);
   const [busy, setBusy] = useState<'save' | 'approve' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -71,23 +83,58 @@ export function ImageAdjustModal({
     };
   }, [storagePath]);
 
-  const baseScale = natural ? Math.max(FRAME_W / natural.w, FRAME_H / natural.h) : 1;
-  const scale = baseScale * zoom;
+  const angleOf = (q: number, t: number) => ((q * 90 + t) * Math.PI) / 180;
+  const angle = angleOf(quarter, tilt);
+
+  /** Lo que ocupa el marco medido en los ejes de la imagen girada. */
+  function frameExtent(a: number) {
+    const c = Math.abs(Math.cos(a));
+    const s = Math.abs(Math.sin(a));
+    return { w: FRAME_W * c + FRAME_H * s, h: FRAME_W * s + FRAME_H * c };
+  }
+  function baseScaleFor(a: number) {
+    if (!natural) return 1;
+    const ext = frameExtent(a);
+    return Math.max(ext.w / natural.w, ext.h / natural.h) * COVER_SLACK;
+  }
+
+  const scale = baseScaleFor(angle) * zoom;
   const dw = natural ? natural.w * scale : 0;
   const dh = natural ? natural.h * scale : 0;
 
-  function clamp(o: { x: number; y: number }, z = zoom) {
+  /**
+   * Limita el desplazamiento para que el marco quede siempre dentro de la
+   * imagen: se mide en los ejes de la imagen girada, donde es un rectángulo.
+   */
+  function clamp(o: { x: number; y: number }, z = zoom, a = angle) {
     if (!natural) return o;
-    const s = baseScale * z;
-    const maxX = Math.max(0, (natural.w * s - FRAME_W) / 2);
-    const maxY = Math.max(0, (natural.h * s - FRAME_H) / 2);
-    return { x: Math.min(maxX, Math.max(-maxX, o.x)), y: Math.min(maxY, Math.max(-maxY, o.y)) };
+    const s = baseScaleFor(a) * z;
+    const ext = frameExtent(a);
+    const maxU = Math.max(0, (natural.w * s - ext.w) / 2);
+    const maxV = Math.max(0, (natural.h * s - ext.h) / 2);
+    const c = Math.cos(a);
+    const sn = Math.sin(a);
+    const u = Math.min(maxU, Math.max(-maxU, o.x * c + o.y * sn));
+    const v = Math.min(maxV, Math.max(-maxV, -o.x * sn + o.y * c));
+    return { x: u * c - v * sn, y: u * sn + v * c };
   }
 
   function applyZoom(next: number) {
     const z = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
     setZoom(z);
     setOffset((o) => clamp(o, z));
+  }
+
+  function applyTilt(next: number) {
+    const t = Math.round(Math.min(MAX_TILT, Math.max(-MAX_TILT, next)) * 10) / 10;
+    setTilt(t);
+    setOffset((o) => clamp(o, zoom, angleOf(quarter, t)));
+  }
+
+  function rotate90() {
+    const q = (quarter + 1) % 4;
+    setQuarter(q);
+    setOffset((o) => clamp(o, zoom, angleOf(q, tilt)));
   }
 
   function onPointerDown(e: PointerEvent<HTMLDivElement>) {
@@ -109,31 +156,30 @@ export function ImageAdjustModal({
   function reset() {
     setZoom(START_ZOOM);
     setOffset({ x: 0, y: 0 });
+    setQuarter(0);
+    setTilt(0);
   }
 
   /** Igual que confirm() + normalizeToPhotocard() de la app. */
   async function render(): Promise<AdjustResult> {
     const img = imgRef.current;
     if (!img || !natural) throw new Error('La imagen aún no carga.');
-    let cropW = FRAME_W / scale;
-    let cropH = FRAME_H / scale;
-    let originX = (dw / 2 - offset.x - FRAME_W / 2) / scale;
-    let originY = (dh / 2 - offset.y - FRAME_H / 2) / scale;
-    // Limitar al tamaño real (el redondeo puede sacar un píxel fuera).
-    cropW = Math.min(cropW, natural.w);
-    cropH = Math.min(cropH, natural.h);
-    originX = Math.min(Math.max(0, originX), natural.w - cropW);
-    originY = Math.min(Math.max(0, originY), natural.h - cropH);
-
-    const width = Math.max(1, Math.round(Math.min(ADJUST_MAX_WIDTH, cropW)));
-    const height = Math.max(1, Math.round(width * (cropH / cropW)));
+    // Ancho del marco en píxeles de la original: hasta ahí se puede guardar sin inventar detalle.
+    const width = Math.max(1, Math.round(Math.min(ADJUST_MAX_WIDTH, FRAME_W / scale)));
+    const height = Math.max(1, Math.round(width * (FRAME_H / FRAME_W)));
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('El navegador no permite generar la imagen.');
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, originX, originY, cropW, cropH, 0, 0, width, height);
+    // Lo mismo que se ve en el marco: centro + desplazamiento, giro y escala.
+    const k = width / FRAME_W;
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(k, (height / FRAME_H));
+    ctx.translate(offset.x, offset.y);
+    ctx.rotate(angle);
+    ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, outputType, ADJUST_JPEG_QUALITY));
     if (!blob) throw new Error('No se pudo generar la imagen.');
     return { blob, width, height };
@@ -176,7 +222,7 @@ export function ImageAdjustModal({
           </div>
 
           <div className="space-y-1.5 order-1 sm:order-none">
-            <div className="text-xs font-bold text-violet-100/80">Nueva (arrastra para mover; zoom con la rueda o la barra)</div>
+            <div className="text-xs font-bold text-violet-100/80" style={{ maxWidth: FRAME_W }}>Nueva (arrastra para mover; zoom con la rueda; endereza con el giro)</div>
             <div
               className="relative rounded-xl bg-black/40 overflow-hidden cursor-grab active:cursor-grabbing touch-none select-none ring-2 ring-fuchsia-400/70"
               style={{ width: FRAME_W, height: FRAME_H }}
@@ -194,10 +240,24 @@ export function ImageAdjustModal({
                   draggable={false}
                   onLoad={(e) => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
                   className="absolute max-w-none pointer-events-none"
-                  style={natural ? { width: dw, height: dh, left: FRAME_W / 2 - dw / 2 + offset.x, top: FRAME_H / 2 - dh / 2 + offset.y } : { opacity: 0 }}
+                  style={natural ? {
+                    width: dw, height: dh, left: FRAME_W / 2 - dw / 2 + offset.x, top: FRAME_H / 2 - dh / 2 + offset.y,
+                    transform: angle ? `rotate(${angle}rad)` : undefined,
+                  } : { opacity: 0 }}
                 />
               ) : (
                 !error && <div className="absolute inset-0 flex items-center justify-center"><Loader2 className="animate-spin text-violet-100/60" /></div>
+              )}
+              {grid && natural && (
+                // Cuadrícula para comparar los bordes de la photocard con líneas rectas.
+                <div
+                  className="absolute inset-0 pointer-events-none"
+                  style={{
+                    backgroundImage: 'linear-gradient(to right, rgba(255,255,255,.35) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,.35) 1px, transparent 1px)',
+                    backgroundSize: `${FRAME_W / 6}px ${FRAME_H / 9}px`,
+                    backgroundPosition: '-0.5px -0.5px',
+                  }}
+                />
               )}
             </div>
             <div className="flex items-center gap-2" style={{ width: FRAME_W }}>
@@ -213,10 +273,28 @@ export function ImageAdjustModal({
                 disabled={!natural}
               />
               <button type="button" className="icon-btn !p-1.5" onClick={() => applyZoom(zoom + 0.1)} disabled={!natural}><Plus size={14} /></button>
-              <button type="button" className="icon-btn !p-1.5" onClick={reset} disabled={!natural} title="Restablecer"><RotateCcw size={14} /></button>
+              <button type="button" className="icon-btn !p-1.5" onClick={reset} disabled={!natural} title="Restablecer zoom, posición y giro"><RotateCcw size={14} /></button>
+            </div>
+            <div className="flex items-center gap-2" style={{ width: FRAME_W }}>
+              <button type="button" className="icon-btn !p-1.5" onClick={() => applyTilt(tilt - TILT_STEP)} disabled={!natural} title={`Girar ${TILT_STEP}° a la izquierda`}><Minus size={14} /></button>
+              <input
+                type="range"
+                min={-MAX_TILT}
+                max={MAX_TILT}
+                step={0.1}
+                value={tilt}
+                onChange={(e) => applyTilt(Number(e.target.value))}
+                onDoubleClick={() => applyTilt(0)}
+                className="flex-1 accent-fuchsia-500"
+                disabled={!natural}
+                title="Enderezar (doble clic: 0°)"
+              />
+              <button type="button" className="icon-btn !p-1.5" onClick={() => applyTilt(tilt + TILT_STEP)} disabled={!natural} title={`Girar ${TILT_STEP}° a la derecha`}><Plus size={14} /></button>
+              <button type="button" className="icon-btn !p-1.5" onClick={rotate90} disabled={!natural} title="Girar 90°"><RotateCw size={14} /></button>
+              <button type="button" className={`icon-btn !p-1.5 ${grid ? '!bg-fuchsia-500/40 text-white' : ''}`} onClick={() => setGrid((g) => !g)} title="Cuadrícula"><Grid3x3 size={14} /></button>
             </div>
             <div className="text-[11px] text-violet-100/60">
-              {zoom.toFixed(2)}× · se guarda en {outputType === 'image/jpeg' ? 'JPEG' : outputType === 'image/png' ? 'PNG' : 'WebP'} de máx. {ADJUST_MAX_WIDTH}×{ADJUST_MAX_WIDTH * 1.5}
+              {zoom.toFixed(2)}× · giro {(quarter * 90 + tilt).toLocaleString('es-CL', { maximumFractionDigits: 1 })}° · se guarda en {outputType === 'image/jpeg' ? 'JPEG' : outputType === 'image/png' ? 'PNG' : 'WebP'} de máx. {ADJUST_MAX_WIDTH}×{ADJUST_MAX_WIDTH * 1.5}
             </div>
           </div>
         </div>
